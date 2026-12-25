@@ -6,10 +6,7 @@
 
 <p align="center">
   <a href="https://vakhula.github.io/gold-dust/">
-    <picture>
-      <source srcset="gold.avif" type="image/avif">
-      <img src="gold.jpg" alt="Картинки із золотого пилу: відкрити живу версію" width="100%">
-    </picture>
+    <img src="gold.webp" alt="Картинки із золотого пилу: відкрити живу версію" width="100%">
   </a>
 </p>
 
@@ -23,7 +20,7 @@ images/              готові картинки для слайдів
 scripts/             скрипти на Node.js, які роблять картинки
 sources/             малюнки й фото, з яких зроблено картинки
 originals/           оригінали: фото й карта в повному розмірі, SVG-малюнки та їхні ліцензії
-gold.avif, gold.jpg  зациклена анімація для цього README і її нерухомий кадр
+gold.webp            зациклена анімація для цього README
 404.html             сторінка «не знайдено»
 package.json         dev-сервер (five-server)
 images.config.mjs    що робить yarn images: файли й параметри
