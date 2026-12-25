@@ -4,6 +4,17 @@
 
 Картинки із золотого пилу: ефект частинок на WebGL2 в одному `index.html`. Без бібліотек і без збирання: Yarn потрібен лише для локального dev-сервера і щоб перемалювати картинки.
 
+<p align="center">
+  <a href="https://vakhula.github.io/gold-dust/">
+    <picture>
+      <source srcset="gold.avif" type="image/avif">
+      <img src="gold.jpg" alt="Картинки із золотого пилу: відкрити живу версію" width="100%">
+    </picture>
+  </a>
+</p>
+
+**Сайт:** https://vakhula.github.io/gold-dust/
+
 **Натхнення:** [The 21st Century Gold Rush](https://highline.huffingtonpost.com/articles/en/the-21st-century-gold-rush-refugees) (HuffPost Highline)
 
 ```
@@ -12,6 +23,7 @@ images/              готові картинки для слайдів
 scripts/             скрипти на Node.js, які роблять картинки
 sources/             малюнки й фото, з яких зроблено картинки
 originals/           оригінали: фото й карта в повному розмірі, SVG-малюнки та їхні ліцензії
+gold.avif, gold.jpg  зациклена анімація для цього README і її нерухомий кадр
 404.html             сторінка «не знайдено»
 package.json         dev-сервер (five-server)
 images.config.mjs    що робить yarn images: файли й параметри
@@ -65,7 +77,7 @@ yarn dev
 git add -A && git commit -m "Що змінилось" && git push
 ```
 
-Посилання в `404.html` ведуть на `/gold/`. Якщо репозиторій називається інакше, замініть на `/<репозиторій>/`, а для власного домену чи сайту на корені на `/`.
+Посилання в `404.html` ведуть на `/gold-dust/`. Якщо репозиторій називається інакше, замініть на `/<репозиторій>/`, а для власного домену чи сайту на корені на `/`.
 
 ## Картинки
 
