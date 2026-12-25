@@ -6,10 +6,7 @@ Pictures made of gold dust: a WebGL2 particle effect in a single `index.html`. N
 
 <p align="center">
   <a href="https://vakhula.github.io/gold-dust/">
-    <picture>
-      <source srcset="gold.avif" type="image/avif">
-      <img src="gold.jpg" alt="Pictures made of gold dust: open the live version" width="100%">
-    </picture>
+    <img src="gold.webp" alt="Pictures made of gold dust: open the live version" width="100%">
   </a>
 </p>
 
@@ -23,7 +20,7 @@ images/              pictures for the slides, ready to use
 scripts/             Node.js scripts that make the pictures
 sources/             drawings and photos the pictures are made from
 originals/           originals: the photo and the map in full size, the SVG drawings, and their licenses
-gold.avif, gold.jpg  looped animation for this README and its still picture
+gold.webp            looped animation for this README
 404.html             "page not found" page
 package.json         dev server (five-server)
 images.config.mjs    what yarn images makes
