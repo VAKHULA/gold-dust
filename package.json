@@ -1,0 +1,20 @@
+{
+  "name": "gold-dust",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Golden Wind — a gold dust particle effect in a single index.html",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "five-server",
+    "images": "node scripts/images.mjs",
+    "images:text": "node scripts/images.mjs text",
+    "images:svg": "node scripts/images.mjs svg",
+    "images:photo": "node scripts/images.mjs photo"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "five-server": "^0.6.1"
+  }
+}

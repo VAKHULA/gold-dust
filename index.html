@@ -1,0 +1,1426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Golden Wind</title>
+  <meta name="description" content="Pictures made of gold dust — a WebGL2 particle effect">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='10' fill='%23e8c46a'/></svg>">
+  <style>
+    :root {
+      --gold: #e8c46a;
+      --gold-dim: rgba(232, 196, 106, .55);
+      --ink: #15171a;
+    }
+
+    * { box-sizing: border-box; }
+
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: var(--ink);
+      color: var(--gold);
+      font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+
+    .credit {
+      position: fixed;
+      top: 18px;
+      left: 18px;
+      color: var(--gold-dim);
+      font-size: 12px;
+      text-decoration: none;
+    }
+
+    .credit:hover,
+    .credit:focus-visible {
+      color: var(--gold);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .error {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" role="img" aria-label="Pictures made of gold dust"></canvas>
+
+  <a
+    class="credit"
+    href="https://highline.huffingtonpost.com/articles/en/the-21st-century-gold-rush-refugees"
+    target="_blank"
+    rel="noopener"
+  >Inspired by The 21st Century Gold Rush</a>
+
+  <script type="module">
+    /**
+     * Golden Wind: pictures made of gold dust. WebGL2, no dependencies.
+     *
+     * What you see. A picture becomes hundreds of thousands of gold grains:
+     *   - appearance: wind carries dust in from the left, every grain on its own path; dust passing over
+     *     the picture leaves gold copies of itself (imprints) there and flies on;
+     *   - life: grains twinkle, a few keep tearing off and blowing away;
+     *   - disappearance: a wave crosses the picture and the wind blows it away to the right.
+     *
+     * How it works. The grains live in textures, one texel per grain, and never leave the GPU:
+     *   - Simulation: a fragment shader reads the state of every grain and writes the next one;
+     *   - Renderer: every grain is drawn as a point, placed by a vertex shader that reads the same state;
+     *     then the bright parts are blurred into a glow and everything is put over the background;
+     *   - GoldDust runs both in a loop and changes the slides.
+     */
+
+    // ===================================================================== settings
+
+    const DEFAULTS = {
+      textureSide: 512,        // grains are stored in square textures: 512² = 262 144 grains per slide
+      windDust: 0.18,          // share of grains that are wind dust, the rest are imprints
+      windSpeed: 0.32,         // screens per second
+      turbulence: 1,           // strength of gusts and eddies
+      spawnSpread: 1.2,        // how stretched out in time the first gust is
+      stickiness: 9,           // how eagerly dust leaves imprints
+      shedding: 0.06,          // share of settled grains that keep tearing off
+      slideDuration: 8,        // seconds from the start of a slide to its fade-out
+      fadeDuration: 3.3,       // seconds for the wave to cross the picture
+      fadeTail: 2.6,           // seconds the blown dust keeps flying before it is gone
+      pause: 0.3,              // seconds between one slide being gone and the next one starting
+      grainSize: 1,            // relative, 1 is the usual size
+      bloom: 1.2,              // strength of the glow
+      bloomThreshold: 0.1,     // only what is brighter than this (0–1) glows
+      filmGrain: 0.6,          // strength of the noise in the background
+      ambientDust: 2500,       // free-floating grains in the air
+      pointerRadius: 0.09,     // how far the pointer blows dust away, in screen heights
+      maxDpr: 2,               // sharper screens are drawn at this pixel ratio
+    };
+
+    const STEP = 1 / 60;             // seconds in one step of the simulation
+    const MAX_STEPS_PER_FRAME = 4;   // a slow frame doesn't make the next one even slower
+    const GRID_SIZE = 160;           // cells along the long side of a picture
+    const FINAL_FADE = 1.2;          // seconds over which leftover blown dust fades out
+    const BACKGROUND = [0x15, 0x17, 0x1a].map((c) => c / 255);   // same as --ink in the page styles
+
+    // ===================================================================== shaders
+
+    const GLSL_COMMON = /* glsl */ `
+      const float TAU = 6.2831853;
+      const vec4 OFFSCREEN = vec4(2.0, 2.0, 2.0, 1.0);
+
+      // phases of a grain
+      const float WAITING = 0.0;   // hidden: wind dust behind the left edge, or an imprint not born yet
+      const float FLYING  = 1.0;   // carried by the wind
+      const float SETTLED = 2.0;   // part of the picture
+      const float BLOWN   = 3.0;   // torn off the picture and blown away to the right
+
+      bool isPhase(float phase, float expected) { return abs(phase - expected) < 0.5; }
+
+      // where a grain is in the textures
+      ivec2 texelOf(int index, int side) { return ivec2(index % side, index / side); }
+
+      // a random number in 0..1, always the same for the same seed
+      // (hash12 from "Hash without Sine" by David Hoskins, MIT, https://www.shadertoy.com/view/4djSRW)
+      float random(vec2 seed) {
+        vec3 p3 = fract(vec3(seed.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      // random numbers at whole coordinates, smoothly blended in between
+      float noise(vec2 p) {
+        vec2 cell = floor(p);
+        vec2 f = fract(p);
+        vec2 blend = f * f * (3.0 - 2.0 * f);
+        float bottom = mix(random(cell), random(cell + vec2(1, 0)), blend.x);
+        float top = mix(random(cell + vec2(0, 1)), random(cell + vec2(1, 1)), blend.x);
+        return mix(bottom, top, blend.y);
+      }
+
+      // large waves of noise with finer ones on top
+      float fractalNoise(vec2 p) { return noise(p) * 0.65 + noise(p * 2.13 + 7.1) * 0.35; }
+    `;
+
+    const FULLSCREEN_VS = /* glsl */ `#version 300 es
+      out vec2 vUv;
+      void main() {
+        // one triangle that covers the whole screen: (0, 0), (2, 0), (0, 2)
+        vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+        vUv = corner;
+        gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+      }
+    `;
+
+    // ---- simulation: one texel per grain, written to two targets (state and velocity)
+
+    const SIMULATION_FS = /* glsl */ `#version 300 es
+      precision highp float;
+      precision highp sampler2D;
+
+      // grains
+      uniform sampler2D uState;      // (x, y, phase, phase start time); x, y in screen space 0..1, y up
+      uniform sampler2D uVelocity;   // (vx, vy, -, -) in screens per second
+      uniform sampler2D uHomes;      // (u, v, random, -): the grain's place in the picture (image uv)
+      uniform int   uWindRows;       // the first texture rows are wind dust, the rest are imprints
+
+      // the same grid over the picture, three times
+      uniform sampler2D uWantGrid;   // how many imprints each cell should get
+      uniform sampler2D uHaveGrid;   // how many have settled
+      uniform sampler2D uFluxGrid;   // (wind dust over the cell right now, sum of its velocities)
+      uniform ivec2 uGridSize;
+      uniform float uWantMean;       // mean over non-empty cells: keeps the pace equal across slides
+
+      // slide
+      uniform vec4  uPlacement;      // image uv → screen: scale.xy, offset.zw
+      uniform float uAspect;         // screen width / height
+      uniform float uTime;
+      uniform float uDt;
+      uniform bool  uReset;          // first step of a slide
+      uniform bool  uActive;         // false while the slide fades out
+      uniform float uFadeStart;
+      uniform float uFadeSpeed;      // of the fade-out wave, in picture heights per second
+
+      // wind
+      uniform float uWindSpeed;
+      uniform float uTurbulence;
+      uniform float uSpawnSpread;
+      uniform float uStickiness;
+      uniform float uShedding;
+
+      // pointer
+      uniform vec3  uPointer;        // xy position, z strength (0 when the pointer is still)
+      uniform vec2  uPointerVel;
+      uniform float uPointerRadius;
+
+      layout(location = 0) out vec4 oState;
+      layout(location = 1) out vec4 oVelocity;
+
+      ${GLSL_COMMON}
+
+      const vec2 NOWHERE = vec2(-9.0);   // far off the screen
+
+      struct Grain {
+        // never change
+        vec2 seed;      // its own source of random numbers
+        vec3 traits;    // three random numbers that make it unlike the others
+        vec2 home;      // its place in the picture (image uv)
+        bool imprint;   // part of the picture; otherwise wind dust
+        // state
+        vec2 pos;
+        vec2 vel;
+        float phase;
+        float since;    // when the phase started
+      };
+
+      Grain readGrain(ivec2 texel) {
+        Grain grain;
+        vec2 seed = vec2(texel);
+        grain.seed = seed;
+        grain.traits = vec3(random(seed + 0.17), random(seed * 1.37 + 3.1), random(seed * 0.71 + 9.7));
+        grain.home = texelFetch(uHomes, texel, 0).xy;
+        grain.imprint = texel.y >= uWindRows;
+
+        vec4 state = texelFetch(uState, texel, 0);
+        grain.pos = state.xy;
+        grain.vel = texelFetch(uVelocity, texel, 0).xy;
+        grain.phase = state.z;
+        grain.since = state.w;
+        return grain;
+      }
+
+      void writeGrain(Grain grain) {
+        oState = vec4(grain.pos, grain.phase, grain.since);
+        oVelocity = vec4(grain.vel, 0.0, 0.0);
+      }
+
+      void setPhase(inout Grain grain, float phase) {
+        grain.phase = phase;
+        grain.since = uTime;
+      }
+
+      vec2 toScreen(vec2 uv) { return uv * uPlacement.xy + uPlacement.zw; }
+      ivec2 gridCell(vec2 uv) { return ivec2(clamp(uv, 0.0, 0.9999) * vec2(uGridSize)); }
+
+      // a random number that is new at every step; pace and spread only tell one sequence from another
+      float roll(vec2 seed, float pace, float spread) { return random(seed + fract(uTime * pace) * spread); }
+
+      // what happens in one step at a given rate per second:
+      // the chance of a random event, or the share of the way in a gradual change
+      float perStep(float rate) { return 1.0 - exp(-uDt * rate); }
+
+      // ---- wind
+
+      // gusts rise and fall, at different heights at different times
+      float gustAt(float y) {
+        return smoothstep(0.3, 0.7, fractalNoise(vec2(uTime * 0.45, y * 2.5 + 3.0)));
+      }
+
+      // curl noise: swirls the dust without pushing the whole stream one way
+      vec2 curl(vec2 p, vec2 scale, vec2 drift) {
+        const float EPS = 0.004;
+        vec2 q = p * scale + drift;
+        vec2 dx = vec2(EPS * scale.x, 0.0);
+        vec2 dy = vec2(0.0, EPS * scale.y);
+        float changeX = fractalNoise(q + dx) - fractalNoise(q - dx);
+        float changeY = fractalNoise(q + dy) - fractalNoise(q - dy);
+        return vec2(changeY, -changeX) / (2.0 * EPS);
+      }
+
+      vec2 windAt(vec2 p, vec3 traits) {
+        float t = uTime;
+        // the overall strength slowly breathes, gust fronts travel with the flow
+        float overall = 0.4 + 1.2 * fractalNoise(vec2(t * 0.23, 1.7));
+        float front = 0.3 + 1.4 * fractalNoise(vec2(p.x * 1.6 - t * 0.55, p.y * 2.2 + t * 0.08));
+        float gusts = mix(1.0, overall * front, clamp(uTurbulence, 0.0, 1.0));
+        vec2 wind = vec2(uWindSpeed * (0.7 + 0.6 * traits.y) * gusts, (traits.z - 0.5) * 0.03);
+        // slow up- and down-drafts that change over time
+        wind.y += (fractalNoise(vec2(p.x * 1.2 - t * 0.3, t * 0.12 + 5.0)) - 0.5) * 0.22 * uTurbulence;
+        // eddies at two scales
+        wind += curl(p, vec2(2.2, 3.4), vec2(-t * 0.3, t * 0.05)) * 0.04 * uTurbulence;
+        wind += curl(p, vec2(6.0, 8.0), vec2(-t * 0.9, 3.7)) * 0.015 * uTurbulence;
+        return wind;
+      }
+
+      // ---- phases: how a grain gets from one to another
+
+      vec2 behindLeftEdge(float y, float lag, float scatter) {
+        return vec2(-0.03 - lag * uSpawnSpread, y + (scatter - 0.5) * 0.3);
+      }
+
+      // a new slide: the first gust is already on its way, everything else waits
+      void reset(inout Grain grain) {
+        bool firstGust = !grain.imprint && grain.traits.z < 0.3;
+        grain.pos = firstGust
+          ? behindLeftEdge(toScreen(grain.home).y, grain.traits.x * 0.7, grain.traits.y)
+          : NOWHERE;
+        grain.vel = vec2(uWindSpeed, 0.0);
+        setPhase(grain, firstGust ? FLYING : WAITING);
+      }
+
+      // height for a new gust: of a few random spots in the picture, the one that lacks dust the most
+      float neediestHeight(vec2 seed) {
+        vec2 size = vec2(textureSize(uHomes, 0));
+        float bestLack = -2.0;
+        float bestV = 0.5;
+        for (int i = 0; i < 4; i++) {
+          vec2 pick = vec2(random(seed + fract(uTime * 1.71) * 37.0 + float(i) * 13.1),
+                           random(seed.yx + fract(uTime * 2.37) * 41.0 + float(i) * 7.7));
+          vec2 spot = texelFetch(uHomes, ivec2(pick * size), 0).xy;
+          ivec2 cell = gridCell(spot);
+          float want = texelFetch(uWantGrid, cell, 0).r;
+          float have = texelFetch(uHaveGrid, cell, 0).r;
+          float lack = (want - have) / max(want, 1.0);
+          if (lack > bestLack) {
+            bestLack = lack;
+            bestV = spot.y;
+          }
+        }
+        return toScreen(vec2(0.0, bestV)).y;
+      }
+
+      // wind dust waits behind the left edge and is released in gusts
+      void launchInGust(inout Grain grain) {
+        vec2 seed = grain.seed;
+        if (roll(seed, 13.7, 1.0) >= perStep(4.5)) return;
+
+        // a third of the dust flies at any height of the screen, the rest where dust is lacking
+        bool anywhere = roll(seed * 1.31, 5.3, 29.0) < 0.33;
+        float y = anywhere ? mix(-0.05, 1.05, roll(seed.yx, 2.9, 17.0)) : neediestHeight(seed);
+
+        float chance = (0.05 + gustAt(y)) / 1.05;   // the stronger the gust there, the greater
+        if (roll(seed * 0.77, 4.1, 23.0) >= chance) return;
+
+        grain.pos = behindLeftEdge(y, random(seed + uTime) * 0.2, random(seed.yx + uTime));
+        grain.vel = vec2(uWindSpeed * 0.6, 0.0);
+        setPhase(grain, FLYING);
+      }
+
+      // an imprint is born when wind dust passes over its spot: it peels off the stream and settles
+      void tryBirth(inout Grain grain) {
+        vec4 flux = texelFetch(uFluxGrid, gridCell(grain.home), 0);
+        float dustCount = flux.r;
+        if (dustCount < 0.5) return;
+
+        // the same chance for every imprint: all cells fill at the same rate,
+        // so the contrast is right from the start
+        float chance = perStep(uStickiness * 0.3 * dustCount / uWantMean);
+        if (roll(grain.seed * 0.913, 3.719, 117.0) >= chance) return;
+
+        vec2 streamVel = flux.gb / dustCount;
+        grain.pos = toScreen(grain.home) - streamVel * (0.03 + 0.07 * grain.traits.x);   // slightly upstream
+        grain.vel = streamVel * 0.7;
+        setPhase(grain, SETTLED);
+      }
+
+      // fade-out: a wave crosses the picture from top to bottom and releases the dust
+      void fadeOutWave(inout Grain grain) {
+        float releaseAt = (1.0 - grain.home.y + grain.traits.y * 0.12) / uFadeSpeed;
+        bool reached = uTime - uFadeStart > releaseAt;
+        bool early = random(grain.seed + uTime) < 0.0006;   // a few don't wait for the wave
+        if (reached || early) setPhase(grain, BLOWN);
+      }
+
+      void pushByPointer(inout Grain grain) {
+        vec2 away = (grain.pos - uPointer.xy) * vec2(uAspect, 1.0);
+        float dist = length(away);
+        float reach = uPointerRadius * (0.55 + 0.9 * grain.traits.x);
+        if (dist >= reach) return;
+
+        float force = (1.0 - dist / reach) * uPointer.z;
+        vec2 direction = normalize(away + 1e-5) / vec2(uAspect, 1.0);
+        grain.vel += (direction * 0.25 + uPointerVel * 0.35) * force;
+        grain.phase = BLOWN;
+        grain.since = uTime - 0.6;   // already part-way up to speed
+      }
+
+      void changePhase(inout Grain grain) {
+        if (isPhase(grain.phase, WAITING) && uActive) {
+          if (grain.imprint) tryBirth(grain);
+          else launchInGust(grain);
+        }
+
+        if (isPhase(grain.phase, SETTLED)) {
+          bool sheds = grain.traits.z < uShedding && uTime - grain.since > 1.0 + grain.traits.x * 6.0;
+          if (!uActive) fadeOutWave(grain);
+          else if (sheds) setPhase(grain, BLOWN);
+        }
+
+        bool pushable = isPhase(grain.phase, FLYING) || isPhase(grain.phase, SETTLED);
+        if (pushable && uPointer.z > 0.0) pushByPointer(grain);
+      }
+
+      // ---- motion
+
+      // settled dust: held in place, barely breathing
+      vec2 settledVelocity(Grain grain) {
+        vec2 breath = vec2(noise(grain.seed * 0.01 + uTime * 0.7),
+                           noise(grain.seed * 0.013 - uTime * 0.6)) - 0.5;
+        return (toScreen(grain.home) - grain.pos) * 14.0 + breath * 0.004;
+      }
+
+      // blown dust: the wind speeds it up to the right, grains rise in waves
+      vec2 blownVelocity(Grain grain) {
+        vec3 traits = grain.traits;
+        float age = uTime - grain.since;
+        float accel = 0.3 * (0.35 + traits.y) * (0.6 + 0.4 * uTurbulence);
+        float maxSpeed = 0.55 * (0.5 + 0.5 * uTurbulence);
+
+        float wave = sin(grain.pos.x * TAU * (1.0 + 6.0 * traits.x)
+                         + age * (1.0 + traits.z * 2.0)
+                         + traits.y * TAU);
+        float rise = (wave + 0.6) * 0.06 * (traits.z + 0.05) * (0.5 + uTurbulence);
+        float draft = fractalNoise(grain.pos * vec2(1.6, 2.8) + vec2(-uTime * 0.4, 0.0)) - 0.5;
+        return vec2(min(maxSpeed, age * accel + 0.01), rise + draft * 0.35 * uTurbulence);
+      }
+
+      // velocity eases towards the desired one
+      void move(inout Grain grain) {
+        vec2 desired;
+        float response;   // how quickly it eases, 1/s
+        if (isPhase(grain.phase, FLYING)) {
+          desired = windAt(grain.pos, grain.traits);
+          response = 3.5;
+        } else if (isPhase(grain.phase, SETTLED)) {
+          desired = settledVelocity(grain);
+          response = 20.0;
+        } else {
+          desired = blownVelocity(grain);
+          response = 2.5;
+        }
+        grain.vel = mix(grain.vel, desired, perStep(response));
+        grain.pos += grain.vel * uDt;
+      }
+
+      // dust that left the screen is hidden and waits for its next turn
+      void hideOffscreen(inout Grain grain) {
+        bool offscreen = grain.pos.x > 1.08
+          || abs(grain.pos.y - 0.5) > 0.7
+          || (isPhase(grain.phase, BLOWN) && grain.pos.x < -0.25);
+        if (offscreen && !isPhase(grain.phase, SETTLED)) {
+          grain.pos = NOWHERE;
+          grain.phase = WAITING;
+        }
+      }
+
+      void main() {
+        Grain grain = readGrain(ivec2(gl_FragCoord.xy));
+        if (uReset) {
+          reset(grain);
+        } else {
+          changePhase(grain);
+          if (!isPhase(grain.phase, WAITING)) {
+            move(grain);
+            hideOffscreen(grain);
+          }
+        }
+        writeGrain(grain);
+      }
+    `;
+
+    // ---- grid counting: one point per grain, added up with additive blending
+
+    // settled imprints: +1 in their home cell
+    const COUNT_SETTLED_VS = /* glsl */ `#version 300 es
+      precision highp float;
+      precision highp sampler2D;
+
+      uniform sampler2D uState;
+      uniform sampler2D uHomes;
+      uniform int uSide;
+
+      out vec4 vValue;
+
+      ${GLSL_COMMON}
+
+      void main() {
+        ivec2 texel = texelOf(gl_VertexID, uSide);
+        float phase = texelFetch(uState, texel, 0).z;
+        vec2 home = texelFetch(uHomes, texel, 0).xy;
+
+        vValue = vec4(1.0);
+        gl_PointSize = 1.0;
+        gl_Position = isPhase(phase, SETTLED) ? vec4(home * 2.0 - 1.0, 0.0, 1.0) : OFFSCREEN;
+      }
+    `;
+
+    // flying wind dust: (+1, its velocity) in the cell it is over
+    const COUNT_WIND_VS = /* glsl */ `#version 300 es
+      precision highp float;
+      precision highp sampler2D;
+
+      uniform sampler2D uState;
+      uniform sampler2D uVelocity;
+      uniform int uSide;
+      uniform vec4 uPlacement;
+
+      out vec4 vValue;
+
+      ${GLSL_COMMON}
+
+      void main() {
+        ivec2 texel = texelOf(gl_VertexID, uSide);
+        vec4 state = texelFetch(uState, texel, 0);
+        vec2 uv = (state.xy - uPlacement.zw) / uPlacement.xy;   // screen → image uv
+
+        vValue = vec4(1.0, texelFetch(uVelocity, texel, 0).xy, 0.0);
+        gl_PointSize = 1.0;
+        gl_Position = isPhase(state.z, FLYING) ? vec4(uv * 2.0 - 1.0, 0.0, 1.0) : OFFSCREEN;
+      }
+    `;
+
+    const COUNT_FS = /* glsl */ `#version 300 es
+      precision highp float;
+      in vec4 vValue;
+      out vec4 fragColor;
+      void main() { fragColor = vValue; }
+    `;
+
+    // ---- drawing the grains
+
+    const GRAINS_VS = /* glsl */ `#version 300 es
+      precision highp float;
+      precision highp sampler2D;
+
+      uniform sampler2D uState;
+      uniform sampler2D uHomes;
+      uniform int   uSide;
+      uniform float uTime;
+      uniform float uPointScale;
+      uniform float uOpacity;
+
+      out vec3  vColor;
+      out float vAlpha;
+
+      ${GLSL_COMMON}
+
+      // from pale gold to dark bronze
+      vec3 goldShade(float pick) {
+        return pick > 0.60 ? vec3(0.98, 0.99, 0.70)
+             : pick > 0.50 ? vec3(1.00, 0.80, 0.34)
+             : pick > 0.30 ? vec3(0.91, 0.63, 0.27)
+             : pick > 0.15 ? vec3(0.73, 0.54, 0.27)
+             : pick > 0.05 ? vec3(0.25, 0.21, 0.07)
+             :               vec3(0.16, 0.11, 0.03);
+      }
+
+      // fades the dust towards the screen edges
+      float edgeFade(vec2 ndc) {
+        vec2 fade = clamp((abs(ndc) * 0.5 - vec2(0.4, 0.45)) * vec2(5.0, 10.0), 0.0, 1.0);
+        return (1.0 - fade.x) * (1.0 - fade.y);
+      }
+
+      void main() {
+        // hidden, unless it gets to the end of main
+        gl_Position = OFFSCREEN;
+        gl_PointSize = 0.0;
+
+        ivec2 texel = texelOf(gl_VertexID, uSide);
+        vec4 state = texelFetch(uState, texel, 0);
+        if (isPhase(state.z, WAITING)) return;
+
+        // twinkle: every grain flares up and dies down in its own rhythm
+        vec2 seed = vec2(texel);
+        float trait = texelFetch(uHomes, texel, 0).z;   // random: the size, and where the cycle starts
+        float rhythm = random(seed * 2.11 + 5.9);
+        float cycle = fract(trait * 1000.0 + uTime * (0.55 + 0.7 * rhythm));
+        float twinkle = sin(cycle * TAU) + 0.03;
+        bool glint = random(seed + floor(uTime * 9.0)) > 0.9988;   // rare white glints
+        if (twinkle <= 0.0 && !glint) return;   // dark right now: almost half of them
+
+        vec2 ndc = state.xy * 2.0 - 1.0;
+        vec3 gold = cycle > 0.3 ? vec3(1.00, 0.90, 0.30) : goldShade(random(seed * 0.37 + 1.3));
+        bool flying = isPhase(state.z, FLYING);   // dimmer and smaller: a grain flares up as it settles
+
+        vColor = glint ? vec3(1.0) : gold * 0.9;
+        vAlpha = (glint ? 1.0 : twinkle) * edgeFade(ndc) * uOpacity * (flying ? 0.8 : 1.0);
+        gl_PointSize = (glint ? 9.0 : 0.2 + 7.0 * trait) * 0.7 * uPointScale * (flying ? 0.85 : 1.0);
+        gl_Position = vec4(ndc, 0.0, 1.0);
+      }
+    `;
+
+    // a light layer of dust floating in the air; stateless, computed from time alone
+    const AMBIENT_VS = /* glsl */ `#version 300 es
+      precision highp float;
+
+      uniform float uTime;
+      uniform float uPointScale;
+      uniform float uTurbulence;
+
+      out vec3  vColor;
+      out float vAlpha;
+
+      ${GLSL_COMMON}
+
+      void main() {
+        vec2 seed = vec2(float(gl_VertexID), 0.5);
+        float start = random(seed + 0.3);
+        float height = random(seed + 7.7);
+        float closeness = random(seed + 3.1);   // closer grains are faster, larger and brighter
+        float rhythm = random(seed + 1.9);
+
+        float speed = (0.015 + 0.06 * closeness) * (0.4 + uTurbulence);
+        float x = fract(start + uTime * speed);
+        float wave = 0.06 * sin(x * TAU * (1.0 + 2.0 * rhythm) + uTime * 0.6 + closeness * TAU);
+        float draft = (fractalNoise(vec2(x * 2.0 - uTime * 0.1, height * 4.0)) - 0.5) * 0.25;
+        float y = height + wave + draft;
+
+        float edge = smoothstep(0.0, 0.12, x) * (1.0 - smoothstep(0.85, 1.0, x));
+        float twinkle = max(0.0, sin(fract(rhythm * 100.0 + uTime * (0.3 + 0.5 * start)) * TAU));
+
+        vColor = mix(vec3(1.0, 0.80, 0.34), vec3(1.0, 0.92, 0.55), height) * 0.9;
+        vAlpha = twinkle * edge * (0.25 + 0.5 * closeness);
+        gl_PointSize = (0.6 + 3.2 * closeness * closeness) * uPointScale;
+        gl_Position = vec4(vec2(x, y) * 2.0 - 1.0, 0.0, 1.0);
+      }
+    `;
+
+    const GRAIN_FS = /* glsl */ `#version 300 es
+      precision highp float;
+
+      in vec3  vColor;
+      in float vAlpha;
+      uniform vec2 uResolution;
+      out vec4 fragColor;
+
+      void main() {
+        vec2 fromCenter = abs(gl_PointCoord - 0.5) * 2.0;
+        float shape = (1.0 - fromCenter.x) * (1.0 - fromCenter.y);          // soft four-pointed star
+        float strength = min(0.72, gl_FragCoord.x / uResolution.x + 0.5);   // weaker near the left edge
+        float alpha = clamp(shape * vAlpha * strength, 0.0, 1.0);
+        fragColor = vec4(vColor * alpha, alpha);   // premultiplied
+      }
+    `;
+
+    // ---- post-processing: bloom and composite
+
+    // 2×2 downsample, keeping only what is brighter than the threshold
+    const BRIGHT_FS = /* glsl */ `#version 300 es
+      precision highp float;
+
+      in vec2 vUv;
+      uniform sampler2D uSource;
+      uniform vec2 uTexel;
+      uniform float uThreshold;
+      out vec4 fragColor;
+
+      void main() {
+        vec4 sum = texture(uSource, vUv + uTexel * vec2(-0.5, -0.5))
+                 + texture(uSource, vUv + uTexel * vec2( 0.5, -0.5))
+                 + texture(uSource, vUv + uTexel * vec2(-0.5,  0.5))
+                 + texture(uSource, vUv + uTexel * vec2( 0.5,  0.5));
+        fragColor = vec4(max(sum.rgb * 0.25 - uThreshold, 0.0) / (1.0 - uThreshold), 1.0);
+      }
+    `;
+
+    // 9-tap gaussian in 5 samples: a sample between two texels blends both of them
+    // (numbers from "Efficient Gaussian blur with linear sampling" by Daniel Rákos)
+    const BLUR_FS = /* glsl */ `#version 300 es
+      precision highp float;
+
+      in vec2 vUv;
+      uniform sampler2D uSource;
+      uniform vec2 uDirection;   // one texel along x or along y
+      out vec4 fragColor;
+
+      void main() {
+        vec2 near = uDirection * 1.3846153846;
+        vec2 far  = uDirection * 3.2307692308;
+        vec3 color = texture(uSource, vUv).rgb * 0.2270270270;
+        color += (texture(uSource, vUv + near).rgb + texture(uSource, vUv - near).rgb) * 0.3162162162;
+        color += (texture(uSource, vUv + far).rgb + texture(uSource, vUv - far).rgb) * 0.0702702703;
+        fragColor = vec4(color, 1.0);
+      }
+    `;
+
+    const COMPOSITE_FS = /* glsl */ `#version 300 es
+      precision highp float;
+
+      in vec2 vUv;
+      uniform sampler2D uScene;
+      uniform sampler2D uBloomHalf;
+      uniform sampler2D uBloomQuarter;
+      uniform vec3  uBackground;
+      uniform float uBloom;
+      uniform float uFilmGrain;
+      uniform float uTime;
+      uniform vec2  uResolution;
+      out vec4 fragColor;
+
+      ${GLSL_COMMON}
+
+      void main() {
+        vec4 scene = texture(uScene, vUv);
+        vec3 glow = (texture(uBloomHalf, vUv).rgb * 0.9 + texture(uBloomQuarter, vUv).rgb * 0.7) * uBloom;
+
+        // background: sparse film grain and a vignette
+        vec3 background = uBackground;
+        float speck = random(floor(vUv * uResolution / 1.5) + floor(uTime * 24.0) * 17.0);
+        if (speck > 0.9) background += background * speck * 0.5 * uFilmGrain;
+        float fromCenter = length((vUv - 0.5) * vec2(uResolution.x / uResolution.y, 1.0));
+        background *= mix(1.0, 0.65, smoothstep(0.35, 1.25, fromCenter));
+
+        fragColor = vec4(min(scene.rgb + glow + background * (1.0 - scene.a), vec3(1.0)), 1.0);
+      }
+    `;
+
+    // ===================================================================== WebGL helpers
+
+    function compileShader(gl, type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`GoldDust: shader failed to compile: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    }
+
+    function createProgram(gl, vertexSource, fragmentSource) {
+      const handle = gl.createProgram();
+      const shaders = [
+        compileShader(gl, gl.VERTEX_SHADER, vertexSource),
+        compileShader(gl, gl.FRAGMENT_SHADER, fragmentSource),
+      ];
+      shaders.forEach((shader) => gl.attachShader(handle, shader));
+      gl.linkProgram(handle);
+      shaders.forEach((shader) => gl.deleteShader(shader));
+      if (!gl.getProgramParameter(handle, gl.LINK_STATUS)) {
+        throw new Error(`GoldDust: program failed to link: ${gl.getProgramInfoLog(handle)}`);
+      }
+      return { handle, setters: createUniformSetters(gl, handle) };
+    }
+
+    /** A setter for every uniform of a program, by name. Every texture gets a unit of its own. */
+    function createUniformSetters(gl, handle) {
+      const methods = {
+        [gl.FLOAT]: 'uniform1f',
+        [gl.FLOAT_VEC2]: 'uniform2fv',
+        [gl.FLOAT_VEC3]: 'uniform3fv',
+        [gl.FLOAT_VEC4]: 'uniform4fv',
+        [gl.INT]: 'uniform1i',
+        [gl.BOOL]: 'uniform1i',
+        [gl.INT_VEC2]: 'uniform2iv',
+      };
+      const setters = {};
+      let nextUnit = 0;
+
+      gl.useProgram(handle);
+      const count = gl.getProgramParameter(handle, gl.ACTIVE_UNIFORMS);
+      for (let i = 0; i < count; i++) {
+        const { name, type } = gl.getActiveUniform(handle, i);
+        const location = gl.getUniformLocation(handle, name);
+        if (type === gl.SAMPLER_2D) {
+          const unit = nextUnit++;
+          gl.uniform1i(location, unit);
+          setters[name] = (texture) => {
+            gl.activeTexture(gl.TEXTURE0 + unit);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+          };
+        } else {
+          const method = methods[type];
+          setters[name] = (value) => gl[method](location, value);
+        }
+      }
+      return setters;
+    }
+
+    /** Switches to a program and sets its uniforms by name. */
+    function setUniforms(gl, { handle, setters }, values) {
+      gl.useProgram(handle);
+      for (const [name, value] of Object.entries(values)) setters[name](value);
+    }
+
+    /** Formats of all the textures, each as [internalFormat, format, type]. */
+    function chooseFormats(gl) {
+      const fullFloat = gl.getExtension('EXT_color_buffer_float');
+      if (!fullFloat && !gl.getExtension('EXT_color_buffer_half_float')) {
+        throw new Error('GoldDust: cannot render to float textures');
+      }
+      return {
+        state: fullFloat ? [gl.RGBA32F, gl.RGBA, gl.FLOAT] : [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT],
+        homes: [gl.RGBA32F, gl.RGBA, gl.FLOAT],
+        wantGrid: [gl.R32F, gl.RED, gl.FLOAT],
+        haveGrid: [gl.R16F, gl.RED, gl.HALF_FLOAT],
+        fluxGrid: [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT],
+        color: [gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE],
+      };
+    }
+
+    function createTexture(gl, width, height, [internalFormat, format, type], { linear = false } = {}) {
+      const texture = gl.createTexture();
+      const filter = linear ? gl.LINEAR : gl.NEAREST;
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return texture;
+    }
+
+    /** Something to draw into: a framebuffer with one texture per format (several for multiple outputs). */
+    function createTarget(gl, width, height, formats, options) {
+      const textures = formats.map((format) => createTexture(gl, width, height, format, options));
+      const attachments = textures.map((_, i) => gl.COLOR_ATTACHMENT0 + i);
+      const framebuffer = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      textures.forEach((texture, i) => {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, attachments[i], gl.TEXTURE_2D, texture, 0);
+      });
+      gl.drawBuffers(attachments);   // stored with the framebuffer
+      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`GoldDust: framebuffer incomplete (${status})`);
+      return { framebuffer, textures, texture: textures[0], width, height };
+    }
+
+    function deleteTarget(gl, { framebuffer, textures }) {
+      gl.deleteFramebuffer(framebuffer);
+      textures.forEach((texture) => gl.deleteTexture(texture));
+    }
+
+    /** Everything drawn after this goes into the target. */
+    function bindTarget(gl, { framebuffer, width, height }) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.viewport(0, 0, width, height);
+    }
+
+    function clearTarget(gl, target) {
+      bindTarget(gl, target);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+
+    /** Runs a fragment shader for every pixel of the target. */
+    function drawFullscreen(gl, program, target, uniforms) {
+      bindTarget(gl, target);
+      setUniforms(gl, program, uniforms);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
+
+    // ===================================================================== slides
+
+    /**
+     * Turns a picture into a home for every grain: its place in the picture. Also makes a grid over
+     * the picture with the number of imprints each cell should get.
+     */
+    function prepareSlide(image, count, windCount, { gamma, fit, maxSide = 720 }) {
+      const { width, height, data } = readPixels(image, maxSide);
+      const cumulative = accumulateWeights(data, gamma);
+      const aspect = width / height;
+      const grid = createWantGrid(aspect);
+      const homes = new Float32Array(count * 4);   // (u, v, random, -) for every grain
+
+      for (let i = 0; i < count; i++) {
+        const pixel = pickPixel(cumulative);
+        const column = pixel % width;
+        const row = Math.floor(pixel / width);
+        const u = (column + 0.5 + jitter()) / width;
+        const v = 1 - (row + 0.5 + jitter()) / height;   // v goes up, rows go down
+        homes[i * 4] = u;
+        homes[i * 4 + 1] = v;
+        homes[i * 4 + 2] = Math.random();
+
+        const isImprint = i >= windCount;   // wind dust comes first
+        if (isImprint) grid.want[gridCell(grid, u, v)]++;
+      }
+
+      const filledCells = grid.want.filter((want) => want > 0).length;
+      grid.wantMean = (count - windCount) / filledCells;
+      return { homes, aspect, fit, grid };
+    }
+
+    /** Pixels of a picture, made smaller if its long side is over `maxSide`. */
+    function readPixels(image, maxSide) {
+      const scale = Math.min(1, maxSide / Math.max(image.naturalWidth, image.naturalHeight));
+      const width = Math.max(1, Math.round(image.naturalWidth * scale));
+      const height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const canvas = Object.assign(document.createElement('canvas'), { width, height });
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(image, 0, 0, width, height);
+      return ctx.getImageData(0, 0, width, height);
+    }
+
+    /** Running total of pixel weights. A weight is brightness^gamma, so bright areas become dense gold. */
+    function accumulateWeights(data, gamma) {
+      const MAX_SUM = 255 * 3;   // red + green + blue
+      const ALMOST_BLACK = 3;    // JPEG noise: no gold here
+      // calculated once for every possible sum, not for every pixel
+      const weights = Float64Array.from({ length: MAX_SUM + 1 }, (_, sum) => (
+        sum > ALMOST_BLACK ? (sum / MAX_SUM) ** gamma : 0
+      ));
+
+      const cumulative = new Float64Array(data.length / 4);
+      let total = 0;
+      for (let i = 0; i < cumulative.length; i++) {
+        const red = data[i * 4];
+        const green = data[i * 4 + 1];
+        const blue = data[i * 4 + 2];
+        total += weights[red + green + blue];
+        cumulative[i] = total;
+      }
+      return cumulative;
+    }
+
+    /** Index of a random pixel, the likelier the greater its weight (binary search). */
+    function pickPixel(cumulative) {
+      let low = 0;
+      let high = cumulative.length - 1;
+      const wanted = Math.random() * cumulative[high];
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (cumulative[middle] < wanted) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    }
+
+    /** Random shift by up to a pixel, so that the grains don't line up in rows. */
+    function jitter() {
+      return Math.random() * 2 - 1;
+    }
+
+    /** An empty grid over a picture, with GRID_SIZE cells along its long side. */
+    function createWantGrid(aspect) {
+      const width = Math.max(1, Math.round(GRID_SIZE * Math.min(1, aspect)));
+      const height = Math.max(1, Math.round(GRID_SIZE / Math.max(1, aspect)));
+      return { width, height, want: new Float32Array(width * height) };
+    }
+
+    /** Index of the grid cell at a point of the picture. */
+    function gridCell({ width, height }, u, v) {
+      const column = clamp(Math.floor(u * width), 0, width - 1);
+      const row = clamp(Math.floor(v * height), 0, height - 1);
+      return row * width + column;
+    }
+
+    /** Image uv → screen for a picture in the middle: [scale x, scale y, offset x, offset y]. */
+    function placeOnScreen({ fit, aspect }, screen) {
+      const width = Math.min(fit * screen.width, fit * screen.height * aspect);
+      const height = width / aspect;
+      const scaleX = width / screen.width;
+      const scaleY = height / screen.height;
+      return [scaleX, scaleY, (1 - scaleX) / 2, (1 - scaleY) / 2];
+    }
+
+    // ===================================================================== simulation
+
+    /** The slide on screen: the state of its grains on the GPU and the steps that change it. */
+    class Simulation {
+      constructor(gl, options, formats) {
+        this.gl = gl;
+        this.options = options;
+        this.formats = formats;
+        this.programs = {
+          step: createProgram(gl, FULLSCREEN_VS, SIMULATION_FS),
+          countSettled: createProgram(gl, COUNT_SETTLED_VS, COUNT_FS),
+          countWind: createProgram(gl, COUNT_WIND_VS, COUNT_FS),
+        };
+
+        // grains fill the textures row by row: wind dust first, then the imprints
+        const side = options.textureSide;
+        this.side = side;
+        this.count = side * side;
+        this.windRows = Math.round(side * options.windDust);
+        this.windCount = this.windRows * side;
+
+        // (state, velocity) of every grain: a step reads `current` and writes `next`, then they swap
+        this.current = createTarget(gl, side, side, [formats.state, formats.state]);
+        this.next = createTarget(gl, side, side, [formats.state, formats.state]);
+        this.homes = createTexture(gl, side, side, formats.homes);
+        this.grids = null;         // made in start(), for the proportions of the picture
+
+        this.slide = null;
+        this.alive = false;        // simulated and drawn
+        this.active = false;       // showing; false while fading out
+        this.needsReset = false;   // the next step is the first one of a slide
+        this.opacity = 1;
+        this.startedAt = 0;
+        this.stoppedAt = 0;
+      }
+
+      get state() { return this.current.textures[0]; }
+      get velocity() { return this.current.textures[1]; }
+
+      start(slide, time) {
+        const { gl, side } = this;
+        this.slide = slide;
+        this.alive = true;
+        this.active = true;
+        this.needsReset = true;
+        this.opacity = 1;
+        this.startedAt = time;
+        this.stoppedAt = 0;
+        gl.bindTexture(gl.TEXTURE_2D, this.homes);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, side, side, gl.RGBA, gl.FLOAT, slide.homes);
+        this.#uploadWantGrid(slide.grid);
+      }
+
+      /** From now on the slide fades out. */
+      stop(time) {
+        this.active = false;
+        this.stoppedAt = time;
+      }
+
+      /** Moves all the grains. */
+      step(time, screen, pointer) {
+        const { gl, options, slide, grids } = this;
+        const placement = placeOnScreen(slide, screen);
+        // the grids are only read while the slide is showing
+        if (this.active && !this.needsReset) this.#countGrains(placement);
+
+        gl.disable(gl.BLEND);
+        drawFullscreen(gl, this.programs.step, this.next, {
+          uState: this.state,
+          uVelocity: this.velocity,
+          uHomes: this.homes,
+          uWindRows: this.windRows,
+          uWantGrid: grids.want,
+          uHaveGrid: grids.have.texture,
+          uFluxGrid: grids.flux.texture,
+          uGridSize: [grids.width, grids.height],
+          uWantMean: slide.grid.wantMean,
+          uPlacement: placement,
+          uAspect: screen.width / screen.height,
+          uTime: time,
+          uDt: STEP,
+          uReset: this.needsReset,
+          uActive: this.active,
+          uFadeStart: this.stoppedAt,
+          uFadeSpeed: 1 / options.fadeDuration,
+          uWindSpeed: options.windSpeed,
+          uTurbulence: options.turbulence,
+          uSpawnSpread: options.spawnSpread,
+          uStickiness: options.stickiness,
+          uShedding: options.shedding,
+          uPointer: [pointer.x, pointer.y, pointer.isBlowing ? pointer.strength : 0],
+          uPointerVel: [clamp(pointer.vx, -3, 3), clamp(pointer.vy, -3, 3)],
+          uPointerRadius: options.pointerRadius,
+        });
+        [this.current, this.next] = [this.next, this.current];
+        this.needsReset = false;
+      }
+
+      /** Counts the imprints settled in each cell and the wind dust passing over it. */
+      #countGrains(placement) {
+        const { gl, side, count, windCount, grids, programs } = this;
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE);
+
+        clearTarget(gl, grids.have);
+        setUniforms(gl, programs.countSettled, { uState: this.state, uHomes: this.homes, uSide: side });
+        gl.drawArrays(gl.POINTS, windCount, count - windCount);
+
+        clearTarget(gl, grids.flux);
+        setUniforms(gl, programs.countWind, {
+          uState: this.state,
+          uVelocity: this.velocity,
+          uSide: side,
+          uPlacement: placement,
+        });
+        gl.drawArrays(gl.POINTS, 0, windCount);
+      }
+
+      #uploadWantGrid({ width, height, want }) {
+        const { gl } = this;
+        if (this.grids?.width !== width || this.grids?.height !== height) this.#createGrids(width, height);
+        gl.bindTexture(gl.TEXTURE_2D, this.grids.want);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.FLOAT, want);
+      }
+
+      #createGrids(width, height) {
+        const { gl, formats } = this;
+        if (this.grids) {
+          gl.deleteTexture(this.grids.want);
+          deleteTarget(gl, this.grids.have);
+          deleteTarget(gl, this.grids.flux);
+        }
+        this.grids = {
+          width,
+          height,
+          want: createTexture(gl, width, height, formats.wantGrid),
+          have: createTarget(gl, width, height, [formats.haveGrid]),
+          flux: createTarget(gl, width, height, [formats.fluxGrid]),
+        };
+      }
+    }
+
+    // ===================================================================== renderer
+
+    /** Draws a frame: the grains, their glow and the background. */
+    class Renderer {
+      constructor(gl, options, formats) {
+        this.gl = gl;
+        this.options = options;
+        this.formats = formats;
+        this.programs = {
+          grains: createProgram(gl, GRAINS_VS, GRAIN_FS),
+          ambient: createProgram(gl, AMBIENT_VS, GRAIN_FS),
+          bright: createProgram(gl, FULLSCREEN_VS, BRIGHT_FS),
+          blur: createProgram(gl, FULLSCREEN_VS, BLUR_FS),
+          composite: createProgram(gl, FULLSCREEN_VS, COMPOSITE_FS),
+        };
+        this.screen = { framebuffer: null, width: 0, height: 0 };   // the canvas, used like any other target
+        this.targets = {};
+        this.resize();
+      }
+
+      /** Follows the size of the canvas on the page. */
+      resize() {
+        const { gl, options, screen } = this;
+        const { canvas } = gl;
+        const dpr = Math.min(window.devicePixelRatio, options.maxDpr);
+        const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+        const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+        if (width === screen.width && height === screen.height) return;
+        Object.assign(canvas, { width, height });
+        Object.assign(screen, { width, height });
+
+        Object.values(this.targets).forEach((target) => deleteTarget(gl, target));
+        this.targets = {
+          scene: this.#createScaledTarget(1),
+          half: this.#createScaledTarget(2),
+          halfTemp: this.#createScaledTarget(2),
+          quarter: this.#createScaledTarget(4),
+          quarterTemp: this.#createScaledTarget(4),
+        };
+      }
+
+      /** A target `divisor` times smaller than the screen. */
+      #createScaledTarget(divisor) {
+        const width = Math.max(1, Math.floor(this.screen.width / divisor));
+        const height = Math.max(1, Math.floor(this.screen.height / divisor));
+        return createTarget(this.gl, width, height, [this.formats.color], { linear: true });
+      }
+
+      render(simulation, time) {
+        this.#drawGrains(simulation, time);
+        this.#drawBloom();
+        this.#drawComposite(time);
+      }
+
+      /** All the grains → scene. */
+      #drawGrains(simulation, time) {
+        const { gl, options, programs, screen, targets } = this;
+        const shared = {
+          uTime: time,
+          uPointScale: (screen.height / 1080) * 1.15 * options.grainSize + 0.15,   // grows with the screen
+          uResolution: [screen.width, screen.height],
+        };
+
+        clearTarget(gl, targets.scene);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // premultiplied alpha
+
+        setUniforms(gl, programs.ambient, { ...shared, uTurbulence: options.turbulence });
+        gl.drawArrays(gl.POINTS, 0, options.ambientDust);
+
+        if (simulation.alive) {
+          setUniforms(gl, programs.grains, {
+            ...shared,
+            uState: simulation.state,
+            uHomes: simulation.homes,
+            uSide: simulation.side,
+            uOpacity: simulation.opacity,
+          });
+          gl.drawArrays(gl.POINTS, 0, simulation.count);
+        }
+        gl.disable(gl.BLEND);
+      }
+
+      /** Bright parts of the scene, blurred at 1/2 and 1/4 of the resolution. */
+      #drawBloom() {
+        const { scene, half, halfTemp, quarter, quarterTemp } = this.targets;
+        this.#downsample(scene, half, this.options.bloomThreshold);
+        this.#blur(half, halfTemp);
+        this.#downsample(half, quarter, 0);
+        this.#blur(quarter, quarterTemp);
+        this.#blur(quarter, quarterTemp);
+      }
+
+      /** Scene + bloom + background → screen. */
+      #drawComposite(time) {
+        const { gl, options, programs, screen, targets } = this;
+        drawFullscreen(gl, programs.composite, screen, {
+          uScene: targets.scene.texture,
+          uBloomHalf: targets.half.texture,
+          uBloomQuarter: targets.quarter.texture,
+          uBackground: BACKGROUND,
+          uBloom: options.bloom,
+          uFilmGrain: options.filmGrain,
+          uTime: time,
+          uResolution: [screen.width, screen.height],
+        });
+      }
+
+      /** Draws `source` into a target half its size, keeping what is brighter than the threshold. */
+      #downsample(source, target, threshold) {
+        drawFullscreen(this.gl, this.programs.bright, target, {
+          uSource: source.texture,
+          uTexel: [1 / source.width, 1 / source.height],
+          uThreshold: threshold,
+        });
+      }
+
+      /** Blurs a target along x into `temp`, then along y back into the target. */
+      #blur(target, temp) {
+        const { gl, programs } = this;
+        const texelX = [1 / target.width, 0];
+        const texelY = [0, 1 / target.height];
+        drawFullscreen(gl, programs.blur, temp, { uSource: target.texture, uDirection: texelX });
+        drawFullscreen(gl, programs.blur, target, { uSource: temp.texture, uDirection: texelY });
+      }
+    }
+
+    // ===================================================================== pointer
+
+    /** Where the pointer is, how fast it moves and how hard it blows. */
+    class Pointer {
+      x = -1;         // screen space 0..1, y up; -1 while the pointer is away
+      y = -1;
+      vx = 0;         // screens per second
+      vy = 0;
+      strength = 0;   // 0..1
+      movedAt = 0;
+
+      constructor(canvas) {
+        this.canvas = canvas;
+        window.addEventListener('pointermove', (event) => this.#move(event), { passive: true });
+        document.documentElement.addEventListener('pointerleave', () => this.#leave());
+      }
+
+      get isBlowing() { return this.x >= 0 && this.strength > 0.02; }
+
+      /** A still pointer stops blowing. */
+      calmDown(now) {
+        if (now - this.movedAt > 60) this.strength *= 0.85;
+      }
+
+      #move(event) {
+        const rect = this.canvas.getBoundingClientRect();
+        const x = (event.clientX - rect.left) / rect.width;
+        const y = 1 - (event.clientY - rect.top) / rect.height;
+        const now = performance.now();
+        if (this.x >= 0) {
+          const dt = Math.max(8, now - this.movedAt) / 1000;
+          this.vx = (this.vx + (x - this.x) / dt) * 0.5;   // averaged with the previous one: smoother
+          this.vy = (this.vy + (y - this.y) / dt) * 0.5;
+          const speed = Math.hypot(this.vx * rect.width / rect.height, this.vy);
+          this.strength = Math.min(1, speed * 0.8);
+        }
+        Object.assign(this, { x, y, movedAt: now });
+      }
+
+      #leave() {
+        this.x = -1;
+        this.strength = 0;
+      }
+    }
+
+    // ===================================================================== GoldDust
+
+    /**
+     * The whole effect on one canvas:
+     *
+     *   const dust = new GoldDust(canvas);
+     *   dust.addImage(image, { gamma: 3, fit: 0.9 });
+     *   dust.play();   // shows the slides one after another, in a loop; more can be added while it plays
+     */
+    class GoldDust {
+      constructor(canvas, options) {
+        const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+        if (!gl) throw new Error('GoldDust: WebGL2 is not available');
+        gl.bindVertexArray(gl.createVertexArray());   // all geometry comes from gl_VertexID
+
+        const formats = chooseFormats(gl);
+        this.options = { ...DEFAULTS, ...options };
+        this.simulation = new Simulation(gl, this.options, formats);
+        this.renderer = new Renderer(gl, this.options, formats);
+        this.pointer = new Pointer(canvas);
+
+        this.slides = [];
+        this.slideIndex = 0;
+        this.time = 0;          // seconds of simulation so far
+        this.accumulator = 0;   // seconds not simulated yet
+        this.lastFrame = performance.now();
+        requestAnimationFrame(this.#frame);
+      }
+
+      /** Adds a loaded <img>. Options: gamma, fit, maxSide; see SLIDES below. */
+      addImage(image, options) {
+        const { count, windCount } = this.simulation;
+        this.slides.push(prepareSlide(image, count, windCount, options));
+      }
+
+      /** Starts the slideshow; at least one picture has to be added before. */
+      play() {
+        this.simulation.start(this.slides[this.slideIndex], this.time);
+      }
+
+      #frame = (now) => {
+        requestAnimationFrame(this.#frame);
+        this.renderer.resize();
+        this.pointer.calmDown(now);
+        this.#simulate((now - this.lastFrame) / 1000);
+        this.lastFrame = now;
+        this.renderer.render(this.simulation, this.time);
+      };
+
+      /** Fixed simulation steps, whatever the display's refresh rate. */
+      #simulate(elapsed) {
+        this.accumulator += elapsed;
+        let steps = 0;
+        while (this.accumulator >= STEP && steps < MAX_STEPS_PER_FRAME) {
+          this.#step();
+          this.accumulator -= STEP;
+          steps++;
+        }
+        if (steps === MAX_STEPS_PER_FRAME) this.accumulator = 0;   // too far behind: drop the backlog
+      }
+
+      #step() {
+        const { simulation, renderer, pointer } = this;
+        this.time += STEP;
+        this.#advanceSlideshow();
+        if (simulation.alive) simulation.step(this.time, renderer.screen, pointer);
+      }
+
+      /** Fades the slide out when its time is up, then starts the next one after a short pause. */
+      #advanceSlideshow() {
+        const { simulation, options, time } = this;
+        if (!simulation.slide) return;   // not playing yet
+
+        if (simulation.active) {
+          if (time - simulation.startedAt >= options.slideDuration) simulation.stop(time);
+          return;
+        }
+
+        const fadeOut = options.fadeDuration + options.fadeTail;
+        const sinceStop = time - simulation.stoppedAt;
+        simulation.opacity = clamp((fadeOut - sinceStop) / FINAL_FADE, 0, 1);
+        if (sinceStop > fadeOut) simulation.alive = false;
+        if (sinceStop >= fadeOut + options.pause) {
+          this.slideIndex = (this.slideIndex + 1) % this.slides.length;
+          simulation.start(this.slides[this.slideIndex], time);
+        }
+      }
+    }
+
+    // ===================================================================== demo
+
+    // in the order of appearance; the pictures are made by scripts/ (see the README for their sources)
+    //   gamma    contrast: higher keeps the dust to the brightest parts
+    //   fit      share of the screen
+    //   maxSide  pixels of the long side that are used: more gives finer detail (720 if left out)
+    const SLIDES = [
+      { src: 'images/title.jpg', gamma: 1.4, fit: 0.84, maxSide: 900 },
+      { src: 'images/symbol.jpg', gamma: 2.2, fit: 0.8 },
+      { src: 'images/bars.jpg', gamma: 2, fit: 1, maxSide: 1200 },
+      { src: 'images/map.jpg', gamma: 1.6, fit: 0.96, maxSide: 1200 },
+      { src: 'images/dunes.jpg', gamma: 2.4, fit: 0.92 },
+    ];
+
+    try {
+      const canvas = document.getElementById('stage');
+      const isSmallScreen = matchMedia('(max-width: 720px)').matches;
+      const dust = new GoldDust(canvas, { textureSide: isSmallScreen ? 256 : 512 });
+      await addSlides(dust);
+    } catch (error) {
+      console.error(error);
+      showError(error);
+    }
+
+    /** Loads all the pictures at once, but starts with the first one without waiting for the rest. */
+    async function addSlides(dust) {
+      const loading = SLIDES.map(async (slide) => ({ slide, image: await loadImage(slide.src) }));
+      for await (const { slide, image } of loading) {
+        if (!image) continue;
+        dust.addImage(image, slide);
+        if (dust.slides.length === 1) dust.play();
+        await new Promise((resolve) => setTimeout(resolve, 100));   // let the animation run in between
+      }
+    }
+
+    /** Resolves to null when there is no such picture: the slide is skipped. */
+    async function loadImage(src) {
+      const image = new Image();
+      image.src = src;
+      try {
+        await image.decode();
+        return image;
+      } catch {
+        console.warn('Could not load', src);
+        return null;
+      }
+    }
+
+    function showError(error) {
+      const message = document.createElement('div');
+      message.className = 'error';
+      message.setAttribute('role', 'alert');
+      // pixels of local files cannot be read from file:// pages
+      message.textContent = location.protocol === 'file:'
+        ? 'Open the page through the dev server: yarn dev'
+        : `Could not start the effect (WebGL2 is required). ${error.message}`;
+      document.body.append(message);
+    }
+  </script>
+</body>
+</html>

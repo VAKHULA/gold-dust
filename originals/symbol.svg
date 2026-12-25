@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="900" viewBox="0 0 900 900">
+  <!-- ☉, the alchemical symbol for gold, lit from the top left -->
+  <defs>
+    <linearGradient id="sheen" gradientUnits="userSpaceOnUse" x1="100" y1="60" x2="800" y2="840">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#8a8a8a"/>
+    </linearGradient>
+  </defs>
+  <circle cx="450" cy="450" r="380" fill="none" stroke="url(#sheen)" stroke-width="64"/>
+  <circle cx="450" cy="450" r="84" fill="url(#sheen)"/>
+</svg>
