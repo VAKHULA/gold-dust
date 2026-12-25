@@ -4,6 +4,17 @@
 
 Pictures made of gold dust: a WebGL2 particle effect in a single `index.html`. No libraries and no build step: Yarn is only used for the local dev server and for redrawing the pictures.
 
+<p align="center">
+  <a href="https://vakhula.github.io/gold-dust/">
+    <picture>
+      <source srcset="gold.avif" type="image/avif">
+      <img src="gold.jpg" alt="Pictures made of gold dust: open the live version" width="100%">
+    </picture>
+  </a>
+</p>
+
+**Live:** https://vakhula.github.io/gold-dust/
+
 **Inspired by:** [The 21st Century Gold Rush](https://highline.huffingtonpost.com/articles/en/the-21st-century-gold-rush-refugees) (HuffPost Highline)
 
 ```
@@ -12,6 +23,7 @@ images/              pictures for the slides, ready to use
 scripts/             Node.js scripts that make the pictures
 sources/             drawings and photos the pictures are made from
 originals/           originals: the photo and the map in full size, the SVG drawings, and their licenses
+gold.avif, gold.jpg  looped animation for this README and its still picture
 404.html             "page not found" page
 package.json         dev server (five-server)
 images.config.mjs    what yarn images makes
@@ -65,7 +77,7 @@ After that, publish every change with:
 git add -A && git commit -m "Describe the change" && git push
 ```
 
-The links in `404.html` point to `/gold/`. If the repository has a different name, replace it with `/<repository>/`, or with `/` for a custom domain or a site at the root.
+The links in `404.html` point to `/gold-dust/`. If the repository has a different name, replace it with `/<repository>/`, or with `/` for a custom domain or a site at the root.
 
 ## Pictures
 
