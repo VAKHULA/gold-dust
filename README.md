@@ -1,6 +1,6 @@
 **English** · [Українська](README.uk.md)
 
-# Golden Wind
+# gold-dust
 
 Pictures made of gold dust: a WebGL2 particle effect in a single `index.html`. No libraries and no build step: Yarn is only used for the local dev server and for redrawing the pictures.
 
